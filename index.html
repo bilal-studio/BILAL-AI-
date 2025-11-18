@@ -1,0 +1,354 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged
+} from 'firebase/auth';
+import {
+  initializeApp
+} from 'firebase/app';
+import {
+  getFirestore, doc, setDoc, collection, onSnapshot, query, limit
+} from 'firebase/firestore';
+
+// --- UTILITY CONSTANTS AND FUNCTIONS ---
+
+const API_KEY = ""; // Canvas environment automatically provides the key
+const FLASH_MODEL = "gemini-2.5-flash-preview-09-2025";
+
+// Helper function for exponential backoff during API calls
+const fetchWithBackoff = async (url, options, maxRetries = 5) => {
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+        try {
+            const response = await fetch(url, options);
+            if (!response.ok) {
+                // Server errors (5xx) or rate limit (429) errors are retried
+                if (response.status === 429 || response.status >= 500) {
+                    throw new Error(`Server error: ${response.status}`);
+                }
+                // For other errors, don't retry, just throw the error
+                const errorBody = await response.json().catch(() => ({}));
+                console.error("API Call Failed:", errorBody);
+                throw new Error(`API Error: ${response.statusText}`);
+            }
+            return response;
+        } catch (error) {
+            if (attempt === maxRetries - 1) {
+                console.error("Fetch failed after all retries:", error);
+                throw error;
+            }
+            const delay = Math.pow(2, attempt) * 1000 + Math.random() * 1000;
+            // console.log(`Retrying in ${delay.toFixed(0)}ms...`);
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
+    }
+};
+
+
+// --- REACT COMPONENT ---
+
+// Component for the dynamic rain effect
+const RainBackground = () => {
+    const drops = [];
+    for (let i = 0; i < 100; i++) {
+        const style = {
+            left: `${Math.random() * 100}vw`,
+            animationDelay: `${Math.random() * 7}s`,
+            animationDuration: `${0.9 + Math.random() * 0.6}s`,
+            opacity: 0.3 + Math.random() * 0.4,
+        };
+        drops.push(<div key={i} className="rain-drop" style={style}></div>);
+    }
+
+    return (
+        <div className="absolute top-0 left-0 w-full h-full overflow-hidden z-0 pointer-events-none">
+            <style>
+                {`
+                .rain-drop {
+                    position: absolute;
+                    width: 1px;
+                    height: 10vh;
+                    background: rgba(174, 194, 224, 0.7); /* Light blue/grey */
+                    bottom: 100%;
+                    animation: rain-fall linear infinite;
+                    transform: rotate(15deg);
+                }
+
+                @keyframes rain-fall {
+                    0% {
+                        transform: translateY(-10vh) rotate(15deg);
+                    }
+                    100% {
+                        transform: translateY(100vh) rotate(15deg);
+                    }
+                }
+                `}
+            </style>
+            {drops}
+        </div>
+    );
+};
+
+
+export default function App() {
+    const [input, setInput] = useState('');
+    const [chatHistory, setChatHistory] = useState([]);
+    const [isLoading, setIsLoading] = useState(false);
+    const [statusMessage, setStatusMessage] = useState(''); // For errors/status
+
+    // Firebase State
+    const [db, setDb] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [userMessages, setUserMessages] = useState([]);
+
+    // 1. FIREBASE INITIALIZATION AND AUTH
+    useEffect(() => {
+        try {
+            const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+            const app = initializeApp(firebaseConfig);
+            const firestore = getFirestore(app);
+            const firebaseAuth = getAuth(app);
+
+            setDb(firestore);
+
+            const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+            // Authentication listener
+            const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                } else {
+                    // Sign in anonymously if no token is available
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(firebaseAuth, initialAuthToken);
+                        setUserId(firebaseAuth.currentUser?.uid || crypto.randomUUID());
+                    } else {
+                        await signInAnonymously(firebaseAuth);
+                        setUserId(firebaseAuth.currentUser?.uid || crypto.randomUUID());
+                    }
+                }
+                setIsAuthReady(true);
+            });
+            return () => unsubscribe();
+        } catch (error) {
+            console.error("Firebase initialization failed:", error);
+        }
+    }, []);
+
+    // 2. FIRESTORE DATA LISTENER (A simple message log)
+    useEffect(() => {
+        if (!isAuthReady || !db || !userId) return;
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const messagesCollectionRef = collection(db, `/artifacts/${appId}/users/${userId}/messages`);
+        
+        // Listen to the last 10 messages for a simple log display
+        const q = query(messagesCollectionRef, limit(10));
+
+        const unsubscribe = onSnapshot(q, (snapshot) => {
+            const messages = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            setUserMessages(messages.sort((a, b) => a.timestamp - b.timestamp));
+        }, (error) => {
+            console.error("Error listening to messages:", error);
+        });
+
+        return () => unsubscribe();
+    }, [db, userId, isAuthReady]);
+
+    const saveMessage = useCallback(async (text, role, docId) => {
+        if (!db || !userId) return;
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const docRef = doc(db, `/artifacts/${appId}/users/${userId}/messages`, docId);
+        
+        try {
+            await setDoc(docRef, {
+                text: text,
+                role: role,
+                timestamp: Date.now(),
+            }, { merge: true });
+        } catch (error) {
+            console.error("Error saving message:", error);
+        }
+    }, [db, userId]);
+
+    // --- AI API HANDLERS ---
+
+    // A. CHAT/TEXT GENERATION
+    const handleSendMessage = useCallback(async (message) => {
+        if (isLoading || !message.trim()) return;
+
+        setIsLoading(true);
+        setStatusMessage('');
+        const newMessage = { role: 'user', text: message };
+        
+        // Temporarily add user message to history
+        setChatHistory(prev => [...prev, newMessage]);
+        setInput('');
+
+        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${FLASH_MODEL}:generateContent?key=${API_KEY}`;
+        
+        // Prepare the prompt with system instructions
+        const chatPrompt = `You are a helpful and versatile AI assistant. Respond to the user's query.\n\nUser: ${message}`;
+        
+        const payload = {
+            contents: [{ parts: [{ text: chatPrompt }] }],
+            // Enable Google Search grounding for up-to-date responses
+            tools: [{ "google_search": {} }], 
+            systemInstruction: {
+                parts: [{ text: "You are a world-class AI assistant named Bilal AI. Always be helpful, friendly, and comprehensive. Provide concise but complete answers." }]
+            },
+        };
+
+        try {
+            const response = await fetchWithBackoff(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const result = await response.json();
+            const candidate = result.candidates?.[0];
+            const generatedText = candidate?.content?.parts?.[0]?.text || "Sorry, I could not process that request.";
+
+            const aiMessage = { role: 'model', text: generatedText };
+            setChatHistory(prev => [...prev, aiMessage]);
+            
+            // Save the user and AI messages to Firestore
+            const userDocId = `msg-${Date.now()}-${Math.random()}`;
+            const aiDocId = `msg-${Date.now() + 1}-${Math.random()}`;
+            saveMessage(message, 'user', userDocId);
+            saveMessage(generatedText, 'model', aiDocId);
+
+        } catch (error) {
+            console.error("Chat API call failed:", error);
+            setStatusMessage(`Error: Failed to get response. Check console for details. (${error.message})`);
+            setChatHistory(prev => [...prev.slice(0, -1)]); // Remove the user message on failure
+        } finally {
+            setIsLoading(false);
+        }
+    }, [isLoading, saveMessage]);
+
+
+    // --- RENDER COMPONENT ---
+    const whatsappNumber = "923368182028";
+    
+    return (
+        <div className="relative min-h-screen bg-gray-900 text-gray-100 font-inter p-4 sm:p-8">
+            <RainBackground />
+            
+            {/* Overlay to darken rain effect and ensure text readability */}
+            <div className="absolute inset-0 bg-black opacity-40 z-10 pointer-events-none"></div>
+
+            <div className="relative z-20">
+                <style>
+                    {/* CSS for loading animation delay */}
+                    {`
+                        @keyframes animation-delay-200 { 0% { opacity: 0.2; } 50% { opacity: 1; } 100% { opacity: 0.2; } }
+                        .animation-delay-200 { animation-delay: 0.2s; }
+                        .animation-delay-400 { animation-delay: 0.4s; }
+                    `}
+                </style>
+                
+                <header className="mb-6 text-center">
+                    <h1 className="text-5xl font-extrabold text-blue-400 drop-shadow-lg">Bilal AI Toolkit</h1>
+                    <p className="text-lg text-gray-300 mt-2">Professional Chat Interface (Text Generation Only)</p>
+                    
+                    {/* WhatsApp Info and Coming Soon (In English) */}
+                    <div className="mt-6 p-4 bg-gray-800 bg-opacity-80 backdrop-blur-sm rounded-xl shadow-lg max-w-lg mx-auto border border-blue-600">
+                        <p className="font-semibold text-blue-400 mb-2 flex items-center justify-center">
+                            Contact (WhatsApp): 
+                            <a 
+                                href={`https://wa.me/${whatsappNumber}`} 
+                                target="_blank" 
+                                className="text-blue-300 hover:text-blue-100 hover:underline ml-2 transition"
+                            >
+                                0336-8182028
+                            </a> 
+                        </p>
+                        <p className="text-sm text-gray-400 mt-2">
+                            Other functions (Image Generation, 3D Model, Video) are **coming soon!**
+                        </p>
+                    </div>
+                    
+                </header>
+                
+                {/* User Info (Firestore Requirement) */}
+                <div className="text-center text-xs text-gray-400 mb-4 p-2 bg-gray-800 bg-opacity-80 rounded-lg shadow-sm max-w-2xl mx-auto border border-gray-700">
+                    {isAuthReady ? (
+                        userId ? `User ID (for Firestore Log): ${userId}` : 'Authentication pending...'
+                    ) : 'Initializing Firebase...'}
+                </div>
+
+                {/* Main Chat Content Area */}
+                <div className="bg-gray-800 bg-opacity-90 backdrop-blur-md p-6 rounded-3xl shadow-2xl border border-blue-700 h-[70vh] max-w-2xl mx-auto flex flex-col">
+                    <div className="flex flex-col h-full">
+                        <div className="flex-grow p-4 space-y-4 overflow-y-auto bg-gray-900 bg-opacity-50 rounded-xl mb-4 shadow-inner border border-gray-700">
+                            <div className="text-center text-gray-400 p-4 border-b border-gray-700">
+                                Start chatting with Bilal AI. (Uses Google Search grounding)
+                            </div>
+                            {chatHistory.map((msg, index) => (
+                                <div key={index} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                                    <div className={`max-w-3/4 p-3 rounded-xl shadow-lg text-sm ${
+                                        msg.role === 'user' 
+                                            ? 'bg-blue-600 text-white rounded-br-none' 
+                                            : 'bg-gray-700 text-gray-100 rounded-tl-none border border-gray-600'
+                                    }`}>
+                                        <strong className="capitalize">{msg.role === 'user' ? 'User' : 'Bilal AI'}:</strong> {msg.text}
+                                    </div>
+                                </div>
+                            ))}
+                            {isLoading && (
+                                 <div className="flex justify-start">
+                                    <div className="max-w-3/4 p-3 rounded-xl bg-gray-700 text-gray-100 rounded-tl-none shadow-md text-sm border border-gray-600">
+                                        <div className="flex items-center space-x-2">
+                                            <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse"></div>
+                                            <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse animation-delay-200"></div>
+                                            <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse animation-delay-400"></div>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+                            {statusMessage && <div className="text-red-400 p-2 text-center text-sm">{statusMessage}</div>}
+                        </div>
+                        
+                        <div className="flex">
+                            <input
+                                type="text"
+                                value={input}
+                                onChange={(e) => setInput(e.target.value)}
+                                onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleSendMessage(input);
+                                }}
+                                placeholder="Type your message here..."
+                                className="flex-grow p-3 border border-gray-600 bg-gray-700 text-white rounded-l-xl focus:outline-none focus:ring-2 focus:ring-blue-500 transition duration-150"
+                                disabled={isLoading}
+                            />
+                            <button
+                                onClick={() => handleSendMessage(input)}
+                                className="bg-blue-600 text-white px-6 py-3 rounded-r-xl font-semibold hover:bg-blue-700 transition duration-150 shadow-lg disabled:bg-gray-500"
+                                disabled={isLoading || !input.trim()}
+                            >
+                                Send
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                
+                {/* Simple Firestore Log for verification */}
+                <div className="mt-8 p-4 bg-gray-800 bg-opacity-80 rounded-xl max-w-2xl mx-auto shadow-inner border border-gray-700">
+                    <h3 className="text-lg font-semibold text-gray-300 mb-3 border-b border-gray-700 pb-2">Firestore Log (Last 10 Messages)</h3>
+                    <div className="max-h-40 overflow-y-auto text-xs space-y-1">
+                        {userMessages.length === 0 ? (
+                            <p className="text-gray-500">No messages saved yet. Try the chat feature!</p>
+                        ) : (
+                            userMessages.map((msg) => (
+                                <p key={msg.id} className={`p-1 rounded ${msg.role === 'user' ? 'bg-blue-900 text-blue-200' : 'bg-purple-900 text-purple-200'}`}>
+                                    <strong>{msg.role}:</strong> {msg.text.substring(0, 80)}...
+                                </p>
+                            ))
+                        )}
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+}
